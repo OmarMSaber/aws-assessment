@@ -1,0 +1,41 @@
+architecture-beta
+    group cognito(cloud)[Cognito Auth]
+    group useast(cloud)[US East 1 Stack]
+    group euwest(cloud)[EU West 1 Stack]
+    group target(cloud)[Unleash Live]
+
+    service pool(server)[User Pool] in cognito
+    service testuser(internet)[Test User] in cognito
+
+    service apigw1(internet)[API Gateway] in useast
+    service greeter1(server)[Greeter Lambda] in useast
+    service dispatch1(server)[Dispatcher Lambda] in useast
+    service ddb1(database)[DynamoDB] in useast
+    service ecs1(server)[ECS Fargate] in useast
+
+    service apigw2(internet)[API Gateway] in euwest
+    service greeter2(server)[Greeter Lambda] in euwest
+    service dispatch2(server)[Dispatcher Lambda] in euwest
+    service ddb2(database)[DynamoDB] in euwest
+    service ecs2(server)[ECS Fargate] in euwest
+
+    service sns(server)[SNS Topic] in target
+
+    testuser:R --> L:pool
+    pool:B --> T:apigw1
+    pool:B --> T:apigw2
+
+    apigw1:B --> T:greeter1
+    apigw1:B --> T:dispatch1
+    greeter1:R --> L:ddb1
+    dispatch1:B --> T:ecs1
+
+    apigw2:B --> T:greeter2
+    apigw2:B --> T:dispatch2
+    greeter2:R --> L:ddb2
+    dispatch2:B --> T:ecs2
+
+    greeter1:B --> T:sns
+    ecs1:B --> T:sns
+    greeter2:B --> T:sns
+    ecs2:B --> T:sns

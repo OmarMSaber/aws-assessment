@@ -1,0 +1,6 @@
+# Copy this file to terraform.tfvars and fill in your values:
+#   cp terraform.tfvars.example terraform.tfvars
+
+email              = ""
+github_repo        = ""
+test_user_password = ""

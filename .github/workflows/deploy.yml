@@ -1,0 +1,241 @@
+name: "Terraform: Lint, Scan, Plan & Deploy"
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "**.tf"
+      - "lambdas/**"
+      - "scripts/**"
+      - ".github/workflows/**"
+  pull_request:
+    branches: [main]
+    paths:
+      - "**.tf"
+      - "lambdas/**"
+      - "scripts/**"
+      - ".github/workflows/**"
+
+permissions:
+  contents: read
+  pull-requests: write
+
+env:
+  TF_VERSION: "1.7.0"
+  PYTHON_VERSION: "3.12"
+
+jobs:
+  lint-validate:
+    name: "Lint & Validate"
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Terraform Format Check
+        id: fmt
+        run: terraform fmt -check -recursive -diff
+        continue-on-error: true
+
+      - name: Terraform Init (no backend)
+        run: terraform init -backend=false
+
+      - name: Terraform Validate
+        id: validate
+        run: terraform validate -no-color
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Lint Lambda Python code
+        id: pylint
+        run: |
+          pip install pylint
+          pylint --disable=C0114,C0115,C0116,E0401 lambdas/*/index.py || true
+        continue-on-error: true
+
+      - name: Post Validation Status to PR
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fmt = '${{ steps.fmt.outcome }}';
+            const validate = '${{ steps.validate.outcome }}';
+            const pylint = '${{ steps.pylint.outcome }}';
+            const body = `### Validation Results
+            | Check | Status |
+            |-------|--------|
+            | Terraform Format | ${fmt === 'success' ? '✅ Passed' : '❌ Failed'} |
+            | Terraform Validate | ${validate === 'success' ? '✅ Passed' : '❌ Failed'} |
+            | Python Lint | ${pylint === 'success' ? '✅ Passed' : '⚠️ Warnings'} |`;
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: body
+            });
+
+  security-scan:
+    name: "Security Scan"
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Run tfsec
+        uses: aquasecurity/tfsec-action@v1.0.3
+        with:
+          working_directory: .
+          soft_fail: true
+          format: lovely
+
+      - name: Run checkov
+        uses: bridgecrewio/checkov-action@v12
+        with:
+          directory: .
+          soft_fail: true
+          output_format: cli
+          framework: terraform
+
+  plan:
+    name: "Terraform Plan"
+    needs: [lint-validate, security-scan]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: us-east-1
+
+      - name: Terraform Init
+        run: terraform init
+
+      - name: Terraform Plan
+        id: plan
+        run: |
+          terraform plan \
+            -var="email=${{ secrets.EMAIL }}" \
+            -var="github_repo=${{ secrets.GITHUB_REPO }}" \
+            -var="test_user_password=${{ secrets.TEST_USER_PASSWORD }}" \
+            -no-color \
+            -out=tfplan
+        continue-on-error: true
+
+      - name: Post Plan to PR
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const outcome = '${{ steps.plan.outcome }}';
+            const body = `### Terraform Plan
+            Status: ${outcome === 'success' ? '✅ Success' : '❌ Failed'}
+            *Full plan output available in the Actions run log.*`;
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: body
+            });
+
+  deploy:
+    name: "Terraform Apply"
+    needs: [plan]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    environment: production
+
+    # Expose terraform outputs to downstream jobs
+    outputs:
+      cognito_pool_id: ${{ steps.tf_output.outputs.cognito_pool_id }}
+      cognito_client_id: ${{ steps.tf_output.outputs.cognito_client_id }}
+      api_url_us_east_1: ${{ steps.tf_output.outputs.api_url_us_east_1 }}
+      api_url_eu_west_1: ${{ steps.tf_output.outputs.api_url_eu_west_1 }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: us-east-1
+
+      - name: Terraform Init
+        run: terraform init
+
+      - name: Terraform Apply
+        run: |
+          terraform apply -auto-approve \
+            -var="email=${{ secrets.EMAIL }}" \
+            -var="github_repo=${{ secrets.GITHUB_REPO }}" \
+            -var="test_user_password=${{ secrets.TEST_USER_PASSWORD }}"
+
+      - name: Capture Terraform Outputs
+        id: tf_output
+        run: |
+          echo "cognito_pool_id=$(terraform output -raw cognito_user_pool_id)" >> "$GITHUB_OUTPUT"
+          echo "cognito_client_id=$(terraform output -raw cognito_client_id)" >> "$GITHUB_OUTPUT"
+          echo "api_url_us_east_1=$(terraform output -raw us_east_1_api_url)" >> "$GITHUB_OUTPUT"
+          echo "api_url_eu_west_1=$(terraform output -raw eu_west_1_api_url)" >> "$GITHUB_OUTPUT"
+
+  integration-test:
+    name: "Integration Tests"
+    needs: [deploy]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install test dependencies
+        run: pip install -r scripts/requirements.txt
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: us-east-1
+
+      - name: Run integration test suite
+        env:
+          COGNITO_POOL_ID: ${{ needs.deploy.outputs.cognito_pool_id }}
+          COGNITO_CLIENT_ID: ${{ needs.deploy.outputs.cognito_client_id }}
+          TEST_USERNAME: ${{ secrets.EMAIL }}
+          TEST_PASSWORD: ${{ secrets.TEST_USER_PASSWORD }}
+          API_URL_US_EAST_1: ${{ needs.deploy.outputs.api_url_us_east_1 }}
+          API_URL_EU_WEST_1: ${{ needs.deploy.outputs.api_url_eu_west_1 }}
+        run: python3 scripts/test.py
